@@ -605,7 +605,7 @@ public final class OnDeviceParloTransport: NSObject {
         isSynthesizerSpeaking = true
 
         let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        utterance.voice = preferredVoice()
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.95
 
         // Emit output delta for following captions & meaning controller
@@ -617,6 +617,31 @@ public final class OnDeviceParloTransport: NSObject {
         ])
 
         synthesizer.speak(utterance)
+    }
+
+    private func preferredVoice() -> AVSpeechSynthesisVoice? {
+        let voices = AVSpeechSynthesisVoice.speechVoices()
+        let candidates = voices.map { voice in
+            let rank: Int
+            switch voice.quality {
+            case .premium: rank = 3
+            case .enhanced: rank = 2
+            default: rank = 1
+            }
+            return SpeechVoiceCandidate(
+                identifier: voice.identifier,
+                name: voice.name,
+                language: voice.language,
+                qualityRank: rank,
+                isNovelty: voice.voiceTraits.contains(.isNoveltyVoice),
+                isPersonal: voice.voiceTraits.contains(.isPersonalVoice)
+            )
+        }
+        if let bestID = SpeechVoiceSelector.selectBestVoiceIdentifier(from: candidates),
+           let voice = voices.first(where: { $0.identifier == bestID }) {
+            return voice
+        }
+        return AVSpeechSynthesisVoice(language: "en-US")
     }
 }
 
