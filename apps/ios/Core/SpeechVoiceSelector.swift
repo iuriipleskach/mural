@@ -26,11 +26,12 @@ public struct SpeechVoiceCandidate: Sendable, Equatable {
 }
 
 public enum SpeechVoiceSelector {
-    /// Selects the highest-quality English voice identifier, preferring `en-US` within the same quality tier
-    /// and excluding novelty or personal voices.
+    /// Selects the highest-quality upgraded English voice identifier (`.enhanced` or `.premium`),
+    /// preferring `en-US` within the same quality tier and excluding novelty or personal voices.
+    /// Returns `nil` when only default/compact voices are available so callers fall back to the OS default.
     public static func selectBestVoiceIdentifier(from candidates: [SpeechVoiceCandidate]) -> String? {
         let eligible = candidates.filter { candidate in
-            guard !candidate.isNovelty, !candidate.isPersonal else { return false }
+            guard candidate.qualityRank >= 2, !candidate.isNovelty, !candidate.isPersonal else { return false }
             let lang = candidate.language.lowercased()
             return lang == "en" || lang.hasPrefix("en-") || lang.hasPrefix("en_")
         }

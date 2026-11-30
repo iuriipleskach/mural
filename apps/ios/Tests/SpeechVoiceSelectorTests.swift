@@ -41,9 +41,11 @@ struct SpeechVoiceSelectorTests {
         #expect(SpeechVoiceSelector.selectBestVoiceIdentifier(from: candidates) == "evan-enhanced")
     }
 
-    @Test func returnsNilWhenNoEligibleEnglishVoiceExists() {
+    @Test func returnsNilWhenNoEligibleUpgradedEnglishVoiceExists() {
         let candidates = [
             SpeechVoiceCandidate(identifier: "uk", name: "Lesya", language: "uk-UA", qualityRank: 3),
+            SpeechVoiceCandidate(identifier: "aaron-compact", name: "Aaron", language: "en-US", qualityRank: 1),
+            SpeechVoiceCandidate(identifier: "samantha-compact", name: "Samantha", language: "en-US", qualityRank: 1),
         ]
 
         #expect(SpeechVoiceSelector.selectBestVoiceIdentifier(from: candidates) == nil)
