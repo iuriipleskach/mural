@@ -51,4 +51,32 @@ final class TranscriptCondenserTests: XCTestCase {
         XCTAssertLessThan(outcome.history.exchanges.count, exchanges.count)
         XCTAssertTrue(smallBudget.fits(promptTokens: outcome.record!.tokensAfter))
     }
+
+    func testCondenserFoldsExchangesExceedingEightTurnWindowUnderBudget() async {
+        let condenser = TranscriptCondenser()
+        XCTAssertEqual(condenser.keepRecentExchanges, 8)
+
+        let exchanges = (0..<10).map { i in
+            ConversationExchange(
+                index: i,
+                learner: "Learner turn \(i) about hiking.",
+                partner: "Partner reply \(i) about trails."
+            )
+        }
+        let history = ConversationHistory(summary: nil, exchanges: exchanges)
+        let outcome = await condenser.condenseIfNeeded(
+            instructions: "Short instructions",
+            history: history,
+            pendingUtterance: "Tell me more."
+        )
+
+        XCTAssertNotNil(outcome.record)
+        XCTAssertEqual(outcome.record?.replacedExchangeRange, 0...1)
+        XCTAssertEqual(outcome.record?.degradedToDrop, false)
+        XCTAssertEqual(outcome.history.exchanges.count, 8)
+        XCTAssertEqual(outcome.history.exchanges.map(\.index), Array(2..<10))
+        XCTAssertNotNil(outcome.history.summary)
+        XCTAssertTrue(outcome.history.summary?.contains("Learner turn 0") == true)
+        XCTAssertTrue(outcome.history.summary?.contains("Learner turn 1") == true)
+    }
 }

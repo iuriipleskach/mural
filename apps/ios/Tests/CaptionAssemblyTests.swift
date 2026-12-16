@@ -58,4 +58,42 @@ final class CaptionAssemblyTests: XCTestCase {
             "A caption repair must not revive previously rejected saved evidence")
         XCTAssertEqual(passage.text, "I like coffeebeans.")
     }
+
+    func testAlternatingTurnsNeverCoalesceAcrossInterveningSpeaker() {
+        var session = SessionRecord(languageID: "en")
+        // Rapid alternating turns where same-speaker gap (1700ms - 800ms = 900ms) is well under 2200ms
+        session.append(Fragment(id: "a1", speaker: .assistant, text: "Hello! How are you?", startMS: 0, endMS: 800))
+        session.append(Fragment(id: "u1a", speaker: .user, text: "I goed", startMS: 900, endMS: 1100))
+        session.append(Fragment(id: "u1b", speaker: .user, text: " to the park.", startMS: 1200, endMS: 1500))
+        session.append(Fragment(id: "a2", speaker: .assistant, text: "Nice! Who went with you?", startMS: 1700, endMS: 2500))
+        session.append(Fragment(id: "u2", speaker: .user, text: "My dog.", startMS: 2600, endMS: 3000))
+
+        let suggestion = CorrectionSuggestion(originalSpan: "I goed", correctedSpan: "I went", category: .grammar)
+        let gated = GatedCorrection(suggestion: suggestion, outcome: .shown)
+        session.corrections["u1a"] = gated
+
+        let passages = session.passages
+        XCTAssertEqual(passages.count, 4)
+        XCTAssertEqual(passages.map(\.speaker), [.assistant, .user, .assistant, .user])
+        XCTAssertEqual(passages.map(\.text), [
+            "Hello! How are you?",
+            "I goed to the park.",
+            "Nice! Who went with you?",
+            "My dog."
+        ])
+        XCTAssertEqual(passages[1].correction, gated)
+        XCTAssertNil(passages[3].correction, "Correction on earlier turn must never leak to newer user turn")
+    }
+
+    func testZeroTimestampAlternatingTurnsDoNotCollapseIntoMegaPassages() {
+        let fragments = [
+            Fragment(id: "a1", speaker: .assistant, text: "Hi there!", startMS: 0, endMS: 1000),
+            Fragment(id: "u1", speaker: .user, text: "Hello!", startMS: 0, endMS: 100),
+            Fragment(id: "a2", speaker: .assistant, text: "What are you reading?", startMS: 0, endMS: 1000),
+            Fragment(id: "u2", speaker: .user, text: "A history book.", startMS: 0, endMS: 100),
+        ]
+        let passages = Transcript.passages(fragments)
+        XCTAssertEqual(passages.count, 4)
+        XCTAssertEqual(passages.map(\.id), ["a1", "u1", "a2", "u2"])
+    }
 }

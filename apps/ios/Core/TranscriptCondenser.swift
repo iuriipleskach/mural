@@ -58,7 +58,7 @@ public struct TranscriptCondenser: Sendable {
         budget: TokenBudget = .afmDefault,
         estimator: TokenEstimator = TokenEstimator(),
         summarizer: any TranscriptSummarizing = DeterministicSummarizer(),
-        keepRecentExchanges: Int = 3
+        keepRecentExchanges: Int = 8
     ) {
         self.budget = budget
         self.estimator = estimator
@@ -91,7 +91,7 @@ public struct TranscriptCondenser: Sendable {
             history: history,
             pendingUtterance: pendingUtterance
         )
-        guard !budget.fits(promptTokens: tokensBefore) else {
+        guard !budget.fits(promptTokens: tokensBefore) || history.exchanges.count > keepRecentExchanges else {
             return CondensationOutcome(history: history, record: nil)
         }
 

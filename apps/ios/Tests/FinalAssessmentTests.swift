@@ -143,4 +143,77 @@ import XCTest
         XCTAssertEqual(received, 0)
         XCTAssertTrue(queue.submit(session))
     }
+
+    func testMultiTurnSessionEndingWithByeOrOKStillAssessesEarlierSubstantiveTurns() async {
+        for closingTurn in ["OK", "Bye!"] {
+            var session = SessionRecord(languageID: "en")
+            session.append(Fragment(id: "a1", speaker: .assistant, text: "What did you do this morning?", startMS: 0, endMS: 1000))
+            session.append(Fragment(id: "u1", speaker: .user, text: "I brewed fresh coffee in the kitchen.", startMS: 1200, endMS: 3000))
+            session.append(Fragment(id: "a2", speaker: .assistant, text: "Nice! Did you read anything?", startMS: 3500, endMS: 4500))
+            session.append(Fragment(id: "u2", speaker: .user, text: "I finished a wonderful mystery novel.", startMS: 4800, endMS: 6800))
+            session.append(Fragment(id: "a3", speaker: .assistant, text: "Have a great afternoon!", startMS: 7200, endMS: 8200))
+            session.append(Fragment(id: "u3", speaker: .user, text: closingTurn, startMS: 8500, endMS: 9000))
+            session.endedAt = .now
+
+            var assessedPassageIDs: [String] = []
+            let queue = FinalAssessmentQueue { snapshot, passage in
+                assessedPassageIDs.append(passage.id)
+                let firstWord = passage.text.split(whereSeparator: { !$0.isLetter }).map(String.init).first(where: { $0.count >= 4 }) ?? "word"
+                let assessment = Assessment(
+                    passageID: passage.id,
+                    revisionKey: passage.revisionKey,
+                    outcome: .success,
+                    suggestedLevel: 3,
+                    nextGoal: "Expand with past-tense connectors.",
+                    capability: "Describes daily activities",
+                    words: [WordProposal(
+                        lemma: firstWord.lowercased(),
+                        meaning: "practiced vocabulary",
+                        form: firstWord,
+                        kind: .independent,
+                        confidence: 0.95,
+                        sourceIDs: passage.fragments.map(\.id),
+                        quote: passage.text,
+                        language: snapshot.languageID
+                    )]
+                )
+                return FinalAssessmentResult(sessionID: snapshot.id, languageID: snapshot.languageID, assessment: assessment)
+            }
+            queue.onResult = { result in
+                if let updated = result.applying(to: session) {
+                    session = updated
+                }
+            }
+
+            XCTAssertTrue(queue.submit(session))
+            await waitUntil { !queue.isPending(session.id) }
+
+            XCTAssertEqual(assessedPassageIDs, ["u1", "u2"], "Closing turn '\(closingTurn)' must not replace substantive turns")
+            XCTAssertEqual(session.assessments.map(\.passageID), ["u1", "u2"])
+        }
+    }
+
+    func testLongMultiTurnSessionSelectsUpToThreeDistributedLongestSubstantiveTurns() {
+        var session = SessionRecord(languageID: "en")
+        let utterances = [
+            "I like tea.",                                                      // u0: 3 words (bucket 0)
+            "Every morning I brew loose leaf green tea before work.",           // u1: 10 words (bucket 0 best)
+            "Sometimes I add honey.",                                           // u2: 4 words (bucket 1)
+            "Last weekend my sister brought roasted oolong leaves from Taipei.", // u3: 10 words (bucket 1 best)
+            "It tasted floral and smooth.",                                     // u4: 5 words (bucket 2)
+            "Next month we plan to attend a traditional tea tasting workshop.", // u5: 11 words (bucket 2 best)
+            "Bye!"                                                              // u6: 1 word (excluded)
+        ]
+        var clock = 0
+        for (idx, text) in utterances.enumerated() {
+            session.append(Fragment(id: "a\(idx)", speaker: .assistant, text: "Prompt \(idx)", startMS: clock, endMS: clock + 500))
+            clock += 600
+            session.append(Fragment(id: "u\(idx)", speaker: .user, text: text, startMS: clock, endMS: clock + 800))
+            clock += 1000
+        }
+        session.endedAt = .now
+
+        let selected = FinalAssessmentQueue.selectPassages(for: session)
+        XCTAssertEqual(selected.map(\.id), ["u1", "u3", "u5"])
+    }
 }

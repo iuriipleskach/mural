@@ -34,6 +34,19 @@ public struct CorrectionGate: Sendable {
         return gate.evaluate(suggestion, learnerUtterance: learnerUtterance)
     }
 
+    /// Returns true only when `learnerUtterance` is a real learner utterance with at least 3 alphabetic words.
+    /// Short acknowledgments (< 3 words), empty greetings, and system cues skip async correction inference entirely.
+    public static func shouldEvaluateUtterance(_ learnerUtterance: String) -> Bool {
+        let trimmed = learnerUtterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("[System cue:") else { return false }
+        let apostrophes: Set<Character> = ["'", "\u{2018}", "\u{2019}"]
+        let wordCount = trimmed
+            .split(whereSeparator: { !$0.isLetter && !apostrophes.contains($0) })
+            .filter { $0.contains(where: \.isLetter) }
+            .count
+        return wordCount >= 3
+    }
+
     // MARK: - Checks (ordered; first failure wins)
 
     public func suppressionReason(for suggestion: CorrectionSuggestion, learnerUtterance: String) -> String? {
@@ -73,7 +86,7 @@ public struct CorrectionGate: Sendable {
 
 /// Deterministic, language-aware text heuristics used by the gate.
 enum TargetLanguageHeuristics {
-    private static let punctuation = CharacterSet(charactersIn: "¿¡!?.,;:()[]\"'«»„“”…")
+    private static let punctuation = CharacterSet(charactersIn: "¿¡!?.,;:()[]\"'\u{2018}\u{2019}«»„“”…")
 
     private static let allowedLetters: [String: Set<Character>] = [
         "en": Set("abcdefghijklmnopqrstuvwxyz")

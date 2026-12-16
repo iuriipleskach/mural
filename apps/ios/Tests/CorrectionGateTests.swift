@@ -95,4 +95,35 @@ final class CorrectionGateTests: XCTestCase {
         XCTAssertEqual(passages.count, 1)
         XCTAssertEqual(passages.first?.correction, gated)
     }
+
+    func testCurlyApostropheContractionCorrectionPassesWhenASRUsesAsciiApostrophe() {
+        let suggestion = CorrectionSuggestion(
+            originalSpan: "She don\u{2019}t",
+            correctedSpan: "She doesn\u{2019}t",
+            category: .grammar
+        )
+        let result = gate.evaluate(suggestion, learnerUtterance: "She don't like espresso.")
+        XCTAssertEqual(result.outcome, .shown)
+        XCTAssertTrue(result.isShown)
+
+        // Pure apostrophe typography difference without lexical change must be suppressed as no-change
+        let typographyOnly = CorrectionSuggestion(
+            originalSpan: "don't",
+            correctedSpan: "don\u{2019}t",
+            category: .grammar
+        )
+        let suppressed = gate.evaluate(typographyOnly, learnerUtterance: "I don't know.")
+        XCTAssertEqual(suppressed.outcome, .suppressed(reason: CorrectionGate.SuppressReason.noChange))
+    }
+
+    func testShouldEvaluateUtteranceShortCircuitsShortOrCueTurns() {
+        XCTAssertFalse(CorrectionGate.shouldEvaluateUtterance(""))
+        XCTAssertFalse(CorrectionGate.shouldEvaluateUtterance("   "))
+        XCTAssertFalse(CorrectionGate.shouldEvaluateUtterance("[System cue: Begin conversation.]"))
+        XCTAssertFalse(CorrectionGate.shouldEvaluateUtterance("Yes!"))
+        XCTAssertFalse(CorrectionGate.shouldEvaluateUtterance("OK thanks"))
+        XCTAssertFalse(CorrectionGate.shouldEvaluateUtterance("I don't"))
+        XCTAssertTrue(CorrectionGate.shouldEvaluateUtterance("I goed home"))
+        XCTAssertTrue(CorrectionGate.shouldEvaluateUtterance("She don't like coffee."))
+    }
 }

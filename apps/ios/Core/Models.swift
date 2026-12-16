@@ -83,6 +83,7 @@ public enum Transcript {
         }
         for (_, fragment) in indexed {
             if let i = result.lastIndex(where: { $0.speaker == fragment.speaker }),
+               Self.canCoalesce(fragment, into: i, within: result),
                fragment.startMS - result[i].endMS <= 2200,
                !fragment.typed, !(result[i].fragments.last?.typed ?? false) {
                 result[i].fragments.append(fragment)
@@ -94,11 +95,24 @@ public enum Transcript {
             let pid = result[i].id
             if let c = corrections[pid] {
                 result[i].correction = c
-            } else if let firstFrag = result[i].fragments.first, let c = corrections[firstFrag.id] {
-                result[i].correction = c
+            } else if let matched = result[i].fragments.lazy.compactMap({ corrections[$0.id] }).first {
+                result[i].correction = matched
             }
         }
         return result.sorted { $0.startMS < $1.startMS }
+    }
+
+    /// Only coalesce with the immediately preceding passage, except when an unbroken streaming
+    /// continuation (`fragment.startMS == target.endMS`) wraps a strictly contained backchannel overlap.
+    private static func canCoalesce(_ fragment: Fragment, into index: Int, within passages: [Passage]) -> Bool {
+        if index == passages.count - 1 {
+            return true
+        }
+        let target = passages[index]
+        guard fragment.startMS == target.endMS else { return false }
+        return passages[(index + 1)...].allSatisfy { other in
+            other.startMS > target.startMS && other.endMS < target.endMS
+        }
     }
 }
 
