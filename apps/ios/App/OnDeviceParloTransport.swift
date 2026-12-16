@@ -46,9 +46,12 @@ private final class AudioState: @unchecked Sendable {
 /// - Half-duplex handoff: ASR is paused while `AVSpeechSynthesizer` speaks.
 /// - Tap-to-interrupt (barge-in): immediate TTS cutoff returning to Listening.
 /// - 10 Hz EMA level metering for `MuralOrb`.
-/// - Decoupled plain-text spoken reply via stateful `FoundationModels` session + async gated correction check.
+/// - Bounded FIFO turn queue with strict 1:1 transcript / KV-cache parity and session-scoped cancellation guards.
 @MainActor
 public final class OnDeviceParloTransport: NSObject {
+    private static let maxPendingTurns = 8
+    private static let maxPendingCorrectionChecks = 8
+
     private enum TurnKind: Equatable {
         case greeting
         case checkIn
@@ -61,6 +64,13 @@ public final class OnDeviceParloTransport: NSObject {
         let learnerUtterance: String
         let fragmentID: String?
         let cueDirective: String?
+    }
+
+    private struct PendingCorrectionCheck: Identifiable {
+        let id = UUID()
+        let targetFragmentID: String?
+        let previousPartnerTurn: String?
+        let learnerUtterance: String
     }
 
     public var onEvent: (([String: Any]) -> Void)?
@@ -86,6 +96,8 @@ public final class OnDeviceParloTransport: NSObject {
 
     private let synthesizer = AVSpeechSynthesizer()
     private var isSynthesizerSpeaking = false
+    private var activeUtterance: AVSpeechUtterance?
+    private var activeUtteranceSessionID: UUID?
 
     private let modelProvider: any RoleplayModelProviding
     private let promptBuilder = PromptBuilder()
@@ -107,6 +119,7 @@ public final class OnDeviceParloTransport: NSObject {
     private var utteranceStartTime: Date?
     private var silenceCheckTimer: Task<Void, Never>?
     private var levelMeterTimer: Task<Void, Never>?
+    private var turnTask: Task<Void, Never>?
     private var correctionTask: Task<Void, Never>?
 
     private var currentInputRMS: Double = 0.0
@@ -114,7 +127,8 @@ public final class OnDeviceParloTransport: NSObject {
     private var smoothedOutputLevel: Double = 0.0
 
     private var isThinking = false
-    private var pendingTurn: TurnRequest?
+    private var pendingTurns: [TurnRequest] = []
+    private var pendingCorrectionChecks: [PendingCorrectionCheck] = []
     private var isClosing = false
 
     public init(modelProvider: any RoleplayModelProviding = ModelProviderFactory.makeRoleplayModel()) {
@@ -126,6 +140,7 @@ public final class OnDeviceParloTransport: NSObject {
     deinit {
         silenceCheckTimer?.cancel()
         levelMeterTimer?.cancel()
+        turnTask?.cancel()
         correctionTask?.cancel()
     }
 
@@ -223,12 +238,14 @@ public final class OnDeviceParloTransport: NSObject {
     ) async throws {
         disconnect()
 
-        self.sessionID = UUID()
+        let connectingSessionID = UUID()
+        self.sessionID = connectingSessionID
         self.sessionStartUptime = ProcessInfo.processInfo.systemUptime
         self.lastEmittedEndMS = 0
         self.activeInstructions = instructions
         self.pendingDirectives = []
-        self.pendingTurn = nil
+        self.pendingTurns = []
+        self.pendingCorrectionChecks = []
         self.currentTheme = theme
         self.learnerState = learner
         self.interests = interests
@@ -243,6 +260,9 @@ public final class OnDeviceParloTransport: NSObject {
         // Request microphone and speech recognition permissions explicitly
         guard await requestPermissions() else {
             throw NSError(domain: "chat.mural.error", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone and speech recognition permissions are required."])
+        }
+        guard !Task.isCancelled, !isClosing, self.sessionID == connectingSessionID else {
+            throw CancellationError()
         }
 
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) else {
@@ -311,7 +331,7 @@ public final class OnDeviceParloTransport: NSObject {
                         ), interruptSpeech: true)
                     }
                 } else if content.contains("Check in with the learner") || content.contains("The learner has been quiet") {
-                    guard !isThinking && pendingTurn == nil else { return true }
+                    guard !isThinking && pendingTurns.isEmpty && turnTask == nil else { return true }
                     enqueueTurn(TurnRequest(
                         kind: .checkIn,
                         learnerUtterance: "",
@@ -353,8 +373,11 @@ public final class OnDeviceParloTransport: NSObject {
 
         case "session.commentary.append":
             if let content = event["content"] as? String {
-                Task { @MainActor in
-                    self.speak(text: content)
+                let activeSessionID = self.sessionID
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isClosing, self.sessionID == activeSessionID else { return }
+                    self.emitOutputTranscriptDelta(text: content)
+                    self.speakAudio(text: content)
                 }
             }
             return true
@@ -376,7 +399,7 @@ public final class OnDeviceParloTransport: NSObject {
             }
             stopListening()
         } else {
-            if !isSynthesizerSpeaking && !isThinking && pendingTurn == nil && !isClosing {
+            if canResumeListening {
                 try? startListening()
             }
         }
@@ -385,8 +408,11 @@ public final class OnDeviceParloTransport: NSObject {
     public func close() {
         self.isClosing = true
         self.isMuted = true
-        self.pendingTurn = nil
+        self.pendingTurns.removeAll()
+        self.pendingCorrectionChecks.removeAll()
         self.pendingDirectives.removeAll()
+        turnTask?.cancel()
+        turnTask = nil
         correctionTask?.cancel()
         correctionTask = nil
         silenceCheckTimer?.cancel()
@@ -398,6 +424,8 @@ public final class OnDeviceParloTransport: NSObject {
 
     public func disconnect() {
         close()
+        // Advance sessionID on disconnect so any detached completion can never match a retired session
+        self.sessionID = UUID()
         levelMeterTimer?.cancel()
         levelMeterTimer = nil
         smoothedInputLevel = 0
@@ -414,6 +442,10 @@ public final class OnDeviceParloTransport: NSObject {
 
     // MARK: - Audio Session & Level Metering
 
+    private var canResumeListening: Bool {
+        !isSynthesizerSpeaking && !isThinking && turnTask == nil && pendingTurns.isEmpty && !isMuted && !isClosing
+    }
+
     private func configureAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
@@ -422,10 +454,11 @@ public final class OnDeviceParloTransport: NSObject {
 
     private func startLevelMeterLoop() {
         levelMeterTimer?.cancel()
+        let activeSessionID = self.sessionID
         levelMeterTimer = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(100))
-                guard let self else { return }
+                guard let self, !Task.isCancelled, self.sessionID == activeSessionID else { return }
 
                 // Controlled 10 Hz cadence reading atomically from audioState
                 let latestRMS = Double(self.audioState.latestRMS)
@@ -454,7 +487,7 @@ public final class OnDeviceParloTransport: NSObject {
     // MARK: - Listening & Silence Endpointing
 
     private func startListening() throws {
-        guard !isSynthesizerSpeaking && !isThinking && pendingTurn == nil && !isMuted && !isClosing else { return }
+        guard canResumeListening else { return }
         guard !audioState.isCapturingAudio else { return }
 
         // Clean up any lingering request or task before starting a new listening turn
@@ -483,6 +516,7 @@ public final class OnDeviceParloTransport: NSObject {
         // Set capturing flag before installing tap
         audioState.isCapturingAudio = true
         let taskID = UUID()
+        let activeSessionID = self.sessionID
         self.currentRecognitionTaskID = taskID
 
         let state = self.audioState
@@ -518,7 +552,9 @@ public final class OnDeviceParloTransport: NSObject {
 
         self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, _ in
             Task { @MainActor [weak self] in
-                guard let self, self.currentRecognitionTaskID == taskID else { return }
+                guard let self,
+                      self.sessionID == activeSessionID,
+                      self.currentRecognitionTaskID == taskID else { return }
                 guard self.audioState.isCapturingAudio || !self.currentUtteranceText.isEmpty else { return }
                 if let result {
                     let text = result.bestTranscription.formattedString
@@ -527,7 +563,7 @@ public final class OnDeviceParloTransport: NSObject {
             }
         }
 
-        startSilenceCheckTimer()
+        startSilenceCheckTimer(activeSessionID: activeSessionID)
     }
 
     private func stopListening() {
@@ -562,6 +598,7 @@ public final class OnDeviceParloTransport: NSObject {
     }
 
     private func handlePartialTranscription(_ text: String) {
+        guard !isClosing else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -598,12 +635,12 @@ public final class OnDeviceParloTransport: NSObject {
         self.currentUtteranceText = trimmed
     }
 
-    private func startSilenceCheckTimer() {
+    private func startSilenceCheckTimer(activeSessionID: UUID) {
         silenceCheckTimer?.cancel()
         silenceCheckTimer = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(100))
-                guard let self else { return }
+                guard let self, !Task.isCancelled, !self.isClosing, self.sessionID == activeSessionID else { return }
 
                 guard !self.currentUtteranceText.isEmpty else { continue }
                 let now = Date()
@@ -634,21 +671,63 @@ public final class OnDeviceParloTransport: NSObject {
         ), interruptSpeech: false)
     }
 
-    // MARK: - Single-Slot Turn Queue, Inference & Async Correction
+    // MARK: - Bounded FIFO Turn Queue, Session-Guarded Inference & Async Corrections
+
+    private func appendPendingTurn(_ request: TurnRequest) {
+        if request.kind == .help,
+           let lastIndex = pendingTurns.indices.last,
+           pendingTurns[lastIndex].kind == .help {
+            // Coalesce consecutive .help requests without overwriting any queued .userUtterance or .greeting
+            let mergedCue: String?
+            switch (pendingTurns[lastIndex].cueDirective, request.cueDirective) {
+            case let (lhs?, rhs?) where lhs != rhs:
+                mergedCue = "\(lhs) \(rhs)"
+            case let (lhs?, _):
+                mergedCue = lhs
+            case let (nil, rhs?):
+                mergedCue = rhs
+            case (nil, nil):
+                mergedCue = nil
+            }
+            pendingTurns[lastIndex] = TurnRequest(
+                kind: .help,
+                learnerUtterance: "",
+                fragmentID: nil,
+                cueDirective: mergedCue
+            )
+            return
+        }
+
+        if pendingTurns.count >= Self.maxPendingTurns {
+            if let cueIndex = pendingTurns.firstIndex(where: { $0.kind != .userUtterance }) {
+                pendingTurns.remove(at: cueIndex)
+            } else {
+                pendingTurns.removeFirst()
+            }
+        }
+        pendingTurns.append(request)
+    }
+
+    private func appendPendingCorrectionCheck(
+        targetFragmentID: String?,
+        previousPartnerTurn: String?,
+        learnerUtterance: String
+    ) {
+        guard CorrectionGate.shouldEvaluateUtterance(learnerUtterance) else { return }
+        if pendingCorrectionChecks.count >= Self.maxPendingCorrectionChecks {
+            pendingCorrectionChecks.removeFirst()
+        }
+        pendingCorrectionChecks.append(PendingCorrectionCheck(
+            targetFragmentID: targetFragmentID,
+            previousPartnerTurn: previousPartnerTurn,
+            learnerUtterance: learnerUtterance
+        ))
+    }
 
     private func enqueueTurn(_ request: TurnRequest, interruptSpeech: Bool) {
         guard !isClosing else { return }
 
-        if isThinking {
-            if request.kind == .checkIn {
-                return
-            }
-            if interruptSpeech {
-                stopListening()
-                stopSpeakingIfNeeded()
-            }
-            // Single-slot overwrite so real learner turns or help() are never silently dropped
-            pendingTurn = request
+        if request.kind == .checkIn && (isThinking || !pendingTurns.isEmpty || turnTask != nil) {
             return
         }
 
@@ -656,20 +735,44 @@ public final class OnDeviceParloTransport: NSObject {
         if interruptSpeech {
             stopSpeakingIfNeeded()
         }
-        pendingTurn = request
-        Task { @MainActor in
-            await self.drainTurnQueue()
+
+        // Cancel any in-flight background correction check so conversational reply generation owns the ANE.
+        // Unfinished checks remain in `pendingCorrectionChecks` and run once `pendingTurns` drains.
+        correctionTask?.cancel()
+        correctionTask = nil
+
+        appendPendingTurn(request)
+
+        guard turnTask == nil else { return }
+        let activeSessionID = self.sessionID
+        setThinking(true)
+        turnTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.drainTurnQueue(activeSessionID: activeSessionID)
         }
     }
 
-    private func drainTurnQueue() async {
-        guard !isThinking && !isClosing else { return }
-        guard pendingTurn != nil else { return }
+    private func cleanupTurnTaskIfCurrentSession(_ activeSessionID: UUID) {
+        guard self.sessionID == activeSessionID else { return }
+        turnTask = nil
+        setThinking(false)
+    }
+
+    private func drainTurnQueue(activeSessionID: UUID) async {
+        guard !Task.isCancelled, !isClosing, self.sessionID == activeSessionID else {
+            cleanupTurnTaskIfCurrentSession(activeSessionID)
+            return
+        }
 
         setThinking(true)
 
-        while let request = pendingTurn, !isClosing {
-            pendingTurn = nil
+        while !pendingTurns.isEmpty {
+            guard !Task.isCancelled, !isClosing, self.sessionID == activeSessionID else {
+                cleanupTurnTaskIfCurrentSession(activeSessionID)
+                return
+            }
+
+            let request = pendingTurns.removeFirst()
             correctionTask?.cancel()
             correctionTask = nil
 
@@ -687,12 +790,19 @@ public final class OnDeviceParloTransport: NSObject {
                 learnerUtterance: request.learnerUtterance
             )
 
+            let historySnapshot = conversationHistory
             let outcome = await condenser.condenseIfNeeded(
                 instructions: fullPromptForBudget.instructions,
-                history: conversationHistory,
+                history: historySnapshot,
                 pendingUtterance: request.learnerUtterance,
-                sessionID: sessionID
+                sessionID: activeSessionID
             )
+
+            guard !Task.isCancelled, !isClosing, self.sessionID == activeSessionID else {
+                cleanupTurnTaskIfCurrentSession(activeSessionID)
+                return
+            }
+
             self.conversationHistory = outcome.history
 
             let previousPartnerTurn = outcome.history.exchanges.last?.partner
@@ -705,8 +815,14 @@ public final class OnDeviceParloTransport: NSObject {
 
             do {
                 let reply = try await modelProvider.generateReply(for: prompt)
-                guard !isClosing else { break }
 
+                guard !Task.isCancelled, !isClosing, self.sessionID == activeSessionID else {
+                    cleanupTurnTaskIfCurrentSession(activeSessionID)
+                    return
+                }
+
+                // Always commit the completed exchange to `conversationHistory` AND emit its output transcript
+                // delta so `SessionRecord`, `conversationHistory`, and `AFMSessionManager`'s KV cache remain 1:1.
                 let exchange = ConversationExchange(
                     index: exchangeIndex,
                     learner: request.learnerUtterance,
@@ -714,78 +830,105 @@ public final class OnDeviceParloTransport: NSObject {
                 )
                 exchangeIndex += 1
                 conversationHistory = conversationHistory.appending(exchange)
+                emitOutputTranscriptDelta(text: reply)
 
-                // If a real learner utterance or help() arrived while inference was running,
-                // skip speaking the stale turn and immediately process the queued turn.
-                if pendingTurn != nil {
+                appendPendingCorrectionCheck(
+                    targetFragmentID: request.fragmentID,
+                    previousPartnerTurn: previousPartnerTurn,
+                    learnerUtterance: request.learnerUtterance
+                )
+
+                // If another turn was queued while this inference ran, skip AVSpeechSynthesizer playback
+                // for the superseded reply so there is zero audio delay before draining the next turn.
+                if !pendingTurns.isEmpty {
                     stopSpeakingIfNeeded()
                     continue
                 }
 
+                turnTask = nil
                 setThinking(false)
-                speak(text: reply)
-                launchAsyncCorrectionCheck(
-                    previousPartnerTurn: previousPartnerTurn,
-                    learnerUtterance: request.learnerUtterance,
-                    targetFragmentID: request.fragmentID
-                )
+                speakAudio(text: reply)
+                startPendingCorrectionChecks(activeSessionID: activeSessionID)
                 return
             } catch {
-                if pendingTurn != nil && !isClosing {
+                guard !Task.isCancelled, !isClosing, self.sessionID == activeSessionID else {
+                    cleanupTurnTaskIfCurrentSession(activeSessionID)
+                    return
+                }
+
+                if !pendingTurns.isEmpty {
                     continue
                 }
+
+                turnTask = nil
                 setThinking(false)
                 onFailure?("Failed to generate response: \(error.localizedDescription)")
-                if !isMuted && !isClosing {
+                if canResumeListening {
                     try? startListening()
                 }
                 return
             }
         }
 
-        setThinking(false)
+        cleanupTurnTaskIfCurrentSession(activeSessionID)
     }
 
-    private func launchAsyncCorrectionCheck(
-        previousPartnerTurn: String?,
-        learnerUtterance: String,
-        targetFragmentID: String?
-    ) {
+    private func startPendingCorrectionChecks(activeSessionID: UUID) {
         correctionTask?.cancel()
         correctionTask = nil
 
-        guard CorrectionGate.shouldEvaluateUtterance(learnerUtterance) else {
+        guard !pendingCorrectionChecks.isEmpty,
+              !isClosing,
+              self.sessionID == activeSessionID else {
             return
         }
 
         correctionTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            do {
-                guard let suggestion = try await self.modelProvider.extractCorrection(
-                    previousPartnerTurn: previousPartnerTurn,
-                    learnerUtterance: learnerUtterance
-                ) else {
+            while let check = self.pendingCorrectionChecks.first {
+                guard !Task.isCancelled, !self.isClosing, self.sessionID == activeSessionID else {
                     return
                 }
-                guard !Task.isCancelled, !self.isClosing else { return }
-                let gated = self.gate.evaluate(suggestion, learnerUtterance: learnerUtterance)
-                if gated.isShown {
-                    var payload: [String: Any] = [
-                        "type": "session.correction",
-                        "correction": gated
-                    ]
-                    if let targetFragmentID, !targetFragmentID.isEmpty {
-                        payload["fragment_id"] = targetFragmentID
+                do {
+                    let suggestion = try await self.modelProvider.extractCorrection(
+                        previousPartnerTurn: check.previousPartnerTurn,
+                        learnerUtterance: check.learnerUtterance
+                    )
+                    guard !Task.isCancelled, !self.isClosing, self.sessionID == activeSessionID else {
+                        return
                     }
-                    self.onEvent?(payload)
+                    self.pendingCorrectionChecks.removeAll { $0.id == check.id }
+
+                    if let suggestion {
+                        let gated = self.gate.evaluate(suggestion, learnerUtterance: check.learnerUtterance)
+                        if gated.isShown {
+                            var payload: [String: Any] = [
+                                "type": "session.correction",
+                                "correction": gated
+                            ]
+                            if let targetFragmentID = check.targetFragmentID, !targetFragmentID.isEmpty {
+                                payload["fragment_id"] = targetFragmentID
+                            }
+                            self.onEvent?(payload)
+                        }
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled, !self.isClosing, self.sessionID == activeSessionID else {
+                        return
+                    }
+                    self.pendingCorrectionChecks.removeAll { $0.id == check.id }
                 }
-            } catch {}
+            }
         }
     }
 
-    // MARK: - Speech Synthesis (TTS) & Barge-In
+    // MARK: - Transcript Emission, Speech Synthesis (TTS) & Barge-In
 
     private func stopSpeakingIfNeeded() {
+        activeUtterance = nil
+        activeUtteranceSessionID = nil
         if isSynthesizerSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
             isSynthesizerSpeaking = false
@@ -796,25 +939,18 @@ public final class OnDeviceParloTransport: NSObject {
     public func interrupt() {
         correctionTask?.cancel()
         correctionTask = nil
+        // Clear any pending background checks on explicit barge-in so upcoming learner speech has zero ANE backlog
+        pendingCorrectionChecks.removeAll()
         if isSynthesizerSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-            isSynthesizerSpeaking = false
-            smoothedOutputLevel = 0
-            if !isMuted && !isClosing && !isThinking && pendingTurn == nil {
+            stopSpeakingIfNeeded()
+            if canResumeListening {
                 try? startListening()
             }
         }
     }
 
-    private func speak(text: String) {
+    private func emitOutputTranscriptDelta(text: String) {
         guard !text.isEmpty && !isClosing else { return }
-
-        stopListening()
-        isSynthesizerSpeaking = true
-
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = preferredVoice()
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.95
 
         let wordCount = max(1, text.split(whereSeparator: \.isWhitespace).count)
         let estimatedDurationMS = max(400, min(15_000, wordCount * 320))
@@ -827,7 +963,20 @@ public final class OnDeviceParloTransport: NSObject {
             "start_ms": range.startMS,
             "end_ms": range.endMS
         ])
+    }
 
+    private func speakAudio(text: String) {
+        guard !text.isEmpty && !isClosing else { return }
+
+        stopListening()
+        isSynthesizerSpeaking = true
+
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = preferredVoice()
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.95
+
+        activeUtterance = utterance
+        activeUtteranceSessionID = sessionID
         synthesizer.speak(utterance)
     }
 
@@ -859,20 +1008,30 @@ public final class OnDeviceParloTransport: NSObject {
 
 extension OnDeviceParloTransport: AVSpeechSynthesizerDelegate {
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.activeUtterance === utterance,
+                  self.activeUtteranceSessionID == self.sessionID else { return }
+            self.activeUtterance = nil
+            self.activeUtteranceSessionID = nil
             self.isSynthesizerSpeaking = false
             self.smoothedOutputLevel = 0
-            if !self.isMuted && !self.isClosing && !self.isThinking && self.pendingTurn == nil {
+            if self.canResumeListening {
                 try? self.startListening()
             }
         }
     }
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.activeUtterance === utterance,
+                  self.activeUtteranceSessionID == self.sessionID else { return }
+            self.activeUtterance = nil
+            self.activeUtteranceSessionID = nil
             self.isSynthesizerSpeaking = false
             self.smoothedOutputLevel = 0
-            if !self.isMuted && !self.isClosing && !self.isThinking && self.pendingTurn == nil {
+            if self.canResumeListening {
                 try? self.startListening()
             }
         }

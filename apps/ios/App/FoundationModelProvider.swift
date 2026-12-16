@@ -69,6 +69,43 @@ public struct AFMSessionAssessment: Sendable, Equatable {
     }
 }
 
+/// Process-wide non-reentrant FIFO gate serializing all on-device Apple FoundationModels ANE invocations
+/// across conversational turns, async grammar checks, and post-session vocabulary assessments.
+private actor AFMExecutionGate {
+    static let shared = AFMExecutionGate()
+
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquire() async {
+        if !isLocked {
+            isLocked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    private func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            isLocked = false
+        }
+    }
+
+    func withExclusiveAccess<T: Sendable>(
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        await acquire()
+        defer { release() }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+}
+
 private actor AFMSessionManager {
     private let promptBuilder = PromptBuilder()
     private var session: LanguageModelSession?
@@ -78,6 +115,8 @@ private actor AFMSessionManager {
     private var forceRebuildNextTurn = false
 
     func generateReply(for prompt: RoleplayPrompt) async throws -> String {
+        try Task.checkCancellation()
+
         let canReuse = !forceRebuildNextTurn
             && session != nil
             && PromptBuilder.canReuseSession(
@@ -87,19 +126,22 @@ private actor AFMSessionManager {
                 for: prompt
             )
 
-        var activeSession: LanguageModelSession
         var workingHistory = prompt.history
-
+        var activeSession: LanguageModelSession
         if canReuse, let existing = session {
             activeSession = existing
         } else {
             activeSession = makeSession(for: prompt, history: workingHistory)
-            session = activeSession
-            cachedBaseInstructions = prompt.baseInstructions
-            cachedSummary = workingHistory.summary
-            cachedExchanges = workingHistory.exchanges
-            forceRebuildNextTurn = false
         }
+
+        // Disarm cached session state BEFORE calling `respond`, because `LanguageModelSession.respond`
+        // mutates `activeSession.transcript` in place. If any error or cancellation escapes, the mutated
+        // session will never be reused on a subsequent turn.
+        self.session = nil
+        self.cachedBaseInstructions = nil
+        self.cachedSummary = nil
+        self.cachedExchanges = []
+        self.forceRebuildNextTurn = true
 
         let firstPromptText = promptBuilder.activeTurnPrompt(for: prompt)
         let firstOptions = GenerationOptions(temperature: 0.75, maximumResponseTokens: 160)
@@ -109,21 +151,14 @@ private actor AFMSessionManager {
             let response = try await activeSession.respond(to: firstPromptText, options: firstOptions)
             firstRaw = response.content
         } catch where Self.isContextSizeExceeded(error) {
-            let keepCount = max(1, min(3, workingHistory.exchanges.count / 2))
-            let trimmedExchanges = workingHistory.exchanges.isEmpty
-                ? []
-                : Array(workingHistory.exchanges.suffix(keepCount))
-            workingHistory = ConversationHistory(summary: workingHistory.summary, exchanges: trimmedExchanges)
+            try Task.checkCancellation()
+            workingHistory = Self.emergencyReducedHistory(workingHistory)
             activeSession = makeSession(for: prompt, history: workingHistory)
-            session = activeSession
-            cachedBaseInstructions = prompt.baseInstructions
-            cachedSummary = workingHistory.summary
-            cachedExchanges = workingHistory.exchanges
-            forceRebuildNextTurn = false
-
             let response = try await activeSession.respond(to: firstPromptText, options: firstOptions)
             firstRaw = response.content
         }
+
+        try Task.checkCancellation()
 
         var finalRaw = firstRaw
         var finalReply = ReplySanitizer.sanitize(firstRaw)
@@ -142,10 +177,6 @@ private actor AFMSessionManager {
             // Roll back the rejected duplicate response by rebuilding the transcript before retrying
             // so the duplicate output never poisons the LanguageModelSession KV cache.
             activeSession = makeSession(for: prompt, history: workingHistory)
-            session = activeSession
-            cachedBaseInstructions = prompt.baseInstructions
-            cachedSummary = workingHistory.summary
-            cachedExchanges = workingHistory.exchanges
 
             let retryPromptText = promptBuilder.activeTurnPrompt(
                 for: prompt,
@@ -159,39 +190,56 @@ private actor AFMSessionManager {
                 if !retrySanitized.isEmpty {
                     finalRaw = retryResponse.content
                     finalReply = retrySanitized
+                } else {
+                    // Retry yielded empty output while activeSession absorbed the retry turn; force rebuild next turn.
+                    finalRaw = ""
                 }
             } catch where Self.isContextSizeExceeded(error) {
-                let trimmedExchanges = Array(workingHistory.exchanges.suffix(2))
-                workingHistory = ConversationHistory(summary: workingHistory.summary, exchanges: trimmedExchanges)
+                try Task.checkCancellation()
+                workingHistory = Self.emergencyReducedHistory(workingHistory)
                 activeSession = makeSession(for: prompt, history: workingHistory)
-                session = activeSession
-                cachedBaseInstructions = prompt.baseInstructions
-                cachedSummary = workingHistory.summary
-                cachedExchanges = workingHistory.exchanges
 
                 let retryResponse = try await activeSession.respond(to: retryPromptText, options: retryOptions)
                 let retrySanitized = ReplySanitizer.sanitize(retryResponse.content)
                 if !retrySanitized.isEmpty {
                     finalRaw = retryResponse.content
                     finalReply = retrySanitized
+                } else {
+                    finalRaw = ""
                 }
             }
         }
 
+        try Task.checkCancellation()
+
         if finalReply.isEmpty {
             finalReply = "Could you tell me a little more about that?"
-            forceRebuildNextTurn = true
-        } else if finalReply != finalRaw.trimmingCharacters(in: .whitespacesAndNewlines) {
-            forceRebuildNextTurn = true
+            return finalReply
         }
 
-        let nextIndex = (workingHistory.exchanges.last?.index ?? -1) + 1
-        cachedExchanges.append(ConversationExchange(
-            index: nextIndex,
-            learner: prompt.learnerUtterance,
-            partner: finalReply
-        ))
+        let transcriptMatchesExact = finalReply == finalRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if transcriptMatchesExact {
+            let nextIndex = (workingHistory.exchanges.last?.index ?? -1) + 1
+            var committedExchanges = workingHistory.exchanges
+            committedExchanges.append(ConversationExchange(
+                index: nextIndex,
+                learner: prompt.learnerUtterance,
+                partner: finalReply
+            ))
+            self.session = activeSession
+            self.cachedBaseInstructions = prompt.baseInstructions
+            self.cachedSummary = workingHistory.summary
+            self.cachedExchanges = committedExchanges
+            self.forceRebuildNextTurn = false
+        }
+
         return finalReply
+    }
+
+    private static func emergencyReducedHistory(_ history: ConversationHistory) -> ConversationHistory {
+        let keepCount = history.exchanges.count <= 1 ? 0 : max(1, history.exchanges.count / 2)
+        let trimmed = keepCount == 0 ? [] : Array(history.exchanges.suffix(keepCount))
+        return ConversationHistory(summary: nil, exchanges: trimmed)
     }
 
     private func makeSession(for prompt: RoleplayPrompt, history: ConversationHistory) -> LanguageModelSession {
@@ -283,7 +331,10 @@ public struct FoundationModelProvider: RoleplayModelProviding, SessionAssessment
     public func generateReply(for prompt: RoleplayPrompt) async throws -> String {
         #if canImport(FoundationModels)
         if Self.isAvailable {
-            return try await sessionManager.generateReply(for: prompt)
+            let manager = sessionManager
+            return try await AFMExecutionGate.shared.withExclusiveAccess {
+                try await manager.generateReply(for: prompt)
+            }
         }
         #endif
         return try await MockRoleplayModel().generateReply(for: prompt)
@@ -299,26 +350,28 @@ public struct FoundationModelProvider: RoleplayModelProviding, SessionAssessment
 
         #if canImport(FoundationModels)
         if Self.isAvailable {
-            let instructions = """
-            Check the learner's English utterance for at most one clear grammar, vocabulary, or register error. \
-            Ignore punctuation, capitalization, and valid casual spoken English. \
-            Set hasError to false when the utterance is already acceptable.
-            """
-            let session = LanguageModelSession(instructions: instructions)
-            var inputLines: [String] = []
-            if let previous = previousPartnerTurn?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !previous.isEmpty {
-                inputLines.append("Previous partner turn: \(previous)")
-            }
-            inputLines.append("Learner utterance: \(learnerUtterance)")
+            let raw = try await AFMExecutionGate.shared.withExclusiveAccess {
+                let instructions = """
+                Check the learner's English utterance for at most one clear grammar, vocabulary, or register error. \
+                Ignore punctuation, capitalization, and valid casual spoken English. \
+                Set hasError to false when the utterance is already acceptable.
+                """
+                let session = LanguageModelSession(instructions: instructions)
+                var inputLines: [String] = []
+                if let previous = previousPartnerTurn?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !previous.isEmpty {
+                    inputLines.append("Previous partner turn: \(previous)")
+                }
+                inputLines.append("Learner utterance: \(learnerUtterance)")
 
-            let options = GenerationOptions(temperature: 0.1, maximumResponseTokens: 80)
-            let response = try await session.respond(
-                to: inputLines.joined(separator: "\n"),
-                generating: AFMCorrectionCheck.self,
-                options: options
-            )
-            let raw = response.content
+                let options = GenerationOptions(temperature: 0.1, maximumResponseTokens: 80)
+                let response = try await session.respond(
+                    to: inputLines.joined(separator: "\n"),
+                    generating: AFMCorrectionCheck.self,
+                    options: options
+                )
+                return response.content
+            }
 
             guard raw.hasError,
                   let orig = raw.correctionOriginal?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -341,14 +394,22 @@ public struct FoundationModelProvider: RoleplayModelProviding, SessionAssessment
     public func assessSession(passage: Passage, context: String, languageID: String = "en") async throws -> Assessment {
         #if canImport(FoundationModels)
         if Self.isAvailable {
-            let instructions = TeachingPolicy.assessment(language: .english)
-            let session = LanguageModelSession(instructions: instructions)
-            var input = "Context:\n\(context)\nTarget Passage: \(passage.text)"
-            if let correction = passage.correction, correction.isShown {
-                input += "\nObserved Correction: '\(correction.original)' -> '\(correction.corrected)'"
+            let passageText = passage.text
+            let shownCorrection: (original: String, corrected: String)? = {
+                guard let correction = passage.correction, correction.isShown else { return nil }
+                return (correction.original, correction.corrected)
+            }()
+
+            let raw = try await AFMExecutionGate.shared.withExclusiveAccess {
+                let instructions = TeachingPolicy.assessment(language: .english)
+                let session = LanguageModelSession(instructions: instructions)
+                var input = "Context:\n\(context)\nTarget Passage: \(passageText)"
+                if let shownCorrection {
+                    input += "\nObserved Correction: '\(shownCorrection.original)' -> '\(shownCorrection.corrected)'"
+                }
+                let response = try await session.respond(to: input, generating: AFMSessionAssessment.self)
+                return response.content
             }
-            let response = try await session.respond(to: input, generating: AFMSessionAssessment.self)
-            let raw = response.content
 
             let proposals = raw.words.prefix(6).map { w -> WordProposal in
                 let kind: EvidenceKind = (w.status.lowercased() == "neededhelp") ? .assisted : .independent
