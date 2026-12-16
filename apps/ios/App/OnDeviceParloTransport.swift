@@ -83,7 +83,7 @@ public final class OnDeviceParloTransport: NSObject {
 
     private var sessionID = UUID()
     private var sessionStartUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
-    private var lastEmittedEndMS: Int = 0
+    private var timeline = TurnTimeline()
 
     private var audioEngine: AVAudioEngine?
     private var isTapInstalled = false
@@ -157,12 +157,18 @@ public final class OnDeviceParloTransport: NSObject {
 
     // MARK: - Monotonic Timestamps & Thinking State
 
-    private func nextTimestampRange(estimatedDurationMS: Int) -> (startMS: Int, endMS: Int) {
+    private func nextTimestampRange(
+        for speaker: Speaker,
+        estimatedDurationMS: Int,
+        completesTurn: Bool
+    ) -> (startMS: Int, endMS: Int) {
         let elapsedMS = max(0, Int((ProcessInfo.processInfo.systemUptime - sessionStartUptime) * 1000))
-        let startMS = max(elapsedMS, lastEmittedEndMS)
-        let endMS = startMS + max(1, estimatedDurationMS)
-        lastEmittedEndMS = endMS
-        return (startMS, endMS)
+        return timeline.nextRange(
+            for: speaker,
+            elapsedMS: elapsedMS,
+            estimatedDurationMS: estimatedDurationMS,
+            completesTurn: completesTurn
+        )
     }
 
     private func setThinking(_ active: Bool) {
@@ -241,7 +247,7 @@ public final class OnDeviceParloTransport: NSObject {
         let connectingSessionID = UUID()
         self.sessionID = connectingSessionID
         self.sessionStartUptime = ProcessInfo.processInfo.systemUptime
-        self.lastEmittedEndMS = 0
+        self.timeline.reset()
         self.activeInstructions = instructions
         self.pendingDirectives = []
         self.pendingTurns = []
@@ -278,7 +284,7 @@ public final class OnDeviceParloTransport: NSObject {
 
         // Reset session start uptime immediately prior to session start emission
         self.sessionStartUptime = ProcessInfo.processInfo.systemUptime
-        self.lastEmittedEndMS = 0
+        self.timeline.reset()
 
         // Emit synthetic mural.session.created & session.started
         onEvent?([
@@ -304,8 +310,9 @@ public final class OnDeviceParloTransport: NSObject {
             guard !typedText.isEmpty else { return false }
             let fragmentID = (event["fragment_id"] as? String) ?? (event["event_id"] as? String)
             if let typedEndMS = event["end_ms"] as? Int {
-                lastEmittedEndMS = max(lastEmittedEndMS, typedEndMS)
+                timeline.recordExternalTurn(speaker: .user, endMS: typedEndMS)
             }
+            timeline.markTurnBoundary()
             enqueueTurn(TurnRequest(
                 kind: .userUtterance,
                 learnerUtterance: typedText,
@@ -323,6 +330,7 @@ public final class OnDeviceParloTransport: NSObject {
                     let typedText = String(content[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                     let fragmentID = event["event_id"] as? String
                     if !typedText.isEmpty {
+                        timeline.markTurnBoundary()
                         enqueueTurn(TurnRequest(
                             kind: .userUtterance,
                             learnerUtterance: typedText,
@@ -622,7 +630,7 @@ public final class OnDeviceParloTransport: NSObject {
             if currentUtteranceFragmentID == nil {
                 currentUtteranceFragmentID = deltaID
             }
-            let range = nextTimestampRange(estimatedDurationMS: max(80, addedWordCount * 180))
+            let range = nextTimestampRange(for: .user, estimatedDurationMS: max(80, addedWordCount * 180), completesTurn: false)
             onEvent?([
                 "type": "session.input_transcript.delta",
                 "event_id": deltaID,
@@ -662,6 +670,7 @@ public final class OnDeviceParloTransport: NSObject {
         currentUtteranceFragmentID = nil
         stopListening()
         guard !utterance.isEmpty else { return }
+        timeline.markTurnBoundary()
 
         enqueueTurn(TurnRequest(
             kind: .userUtterance,
@@ -814,7 +823,8 @@ public final class OnDeviceParloTransport: NSObject {
             )
 
             do {
-                let reply = try await modelProvider.generateReply(for: prompt)
+                let replyOutcome = try await modelProvider.generateReplyOutcome(for: prompt)
+                let reply = replyOutcome.reply
 
                 guard !Task.isCancelled, !isClosing, self.sessionID == activeSessionID else {
                     cleanupTurnTaskIfCurrentSession(activeSessionID)
@@ -829,7 +839,7 @@ public final class OnDeviceParloTransport: NSObject {
                     partner: reply
                 )
                 exchangeIndex += 1
-                conversationHistory = conversationHistory.appending(exchange)
+                conversationHistory = replyOutcome.effectiveHistory.appending(exchange)
                 emitOutputTranscriptDelta(text: reply)
 
                 appendPendingCorrectionCheck(
@@ -937,15 +947,12 @@ public final class OnDeviceParloTransport: NSObject {
     }
 
     public func interrupt() {
-        correctionTask?.cancel()
-        correctionTask = nil
-        // Clear any pending background checks on explicit barge-in so upcoming learner speech has zero ANE backlog
-        pendingCorrectionChecks.removeAll()
-        if isSynthesizerSpeaking {
-            stopSpeakingIfNeeded()
-            if canResumeListening {
-                try? startListening()
-            }
+        // Non-destructive: only barge in on active TTS. `enqueueTurn` already cancels `correctionTask`
+        // while preserving `pendingCorrectionChecks`.
+        guard isSynthesizerSpeaking else { return }
+        stopSpeakingIfNeeded()
+        if canResumeListening {
+            try? startListening()
         }
     }
 
@@ -954,7 +961,7 @@ public final class OnDeviceParloTransport: NSObject {
 
         let wordCount = max(1, text.split(whereSeparator: \.isWhitespace).count)
         let estimatedDurationMS = max(400, min(15_000, wordCount * 320))
-        let range = nextTimestampRange(estimatedDurationMS: estimatedDurationMS)
+        let range = nextTimestampRange(for: .assistant, estimatedDurationMS: estimatedDurationMS, completesTurn: true)
 
         onEvent?([
             "type": "session.output_transcript.delta",

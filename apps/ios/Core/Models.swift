@@ -401,3 +401,54 @@ public enum MinuteBalanceTime {
     }
     public static func isEligible(_ milliseconds: Int) -> Bool { milliseconds > 0 }
 }
+
+/// Monotonic session-relative millisecond allocator that preserves intra-utterance delta coalescing
+/// while separating distinct back-to-back same-speaker turns beyond the 2,200ms passage window.
+public struct TurnTimeline: Sendable, Equatable {
+    public static let sameSpeakerTurnSeparationMS = 2_201
+
+    public private(set) var lastEmittedEndMS: Int = 0
+    public private(set) var lastEmittedSpeaker: Speaker? = nil
+    public private(set) var needsSameSpeakerTurnGap: Bool = false
+
+    public init() {}
+
+    public mutating func reset() {
+        lastEmittedEndMS = 0
+        lastEmittedSpeaker = nil
+        needsSameSpeakerTurnGap = false
+    }
+
+    public mutating func markTurnBoundary() {
+        if lastEmittedSpeaker != nil {
+            needsSameSpeakerTurnGap = true
+        }
+    }
+
+    public mutating func recordExternalTurn(speaker: Speaker, endMS: Int) {
+        lastEmittedEndMS = max(lastEmittedEndMS, max(0, endMS))
+        lastEmittedSpeaker = speaker
+        needsSameSpeakerTurnGap = true
+    }
+
+    public mutating func nextRange(
+        for speaker: Speaker,
+        elapsedMS: Int,
+        estimatedDurationMS: Int,
+        completesTurn: Bool
+    ) -> (startMS: Int, endMS: Int) {
+        let clampedElapsed = max(0, elapsedMS)
+        let minFloor: Int
+        if needsSameSpeakerTurnGap && lastEmittedSpeaker == speaker {
+            minFloor = lastEmittedEndMS + Self.sameSpeakerTurnSeparationMS
+        } else {
+            minFloor = lastEmittedEndMS
+        }
+        let startMS = max(clampedElapsed, minFloor)
+        let endMS = startMS + max(1, estimatedDurationMS)
+        lastEmittedEndMS = endMS
+        lastEmittedSpeaker = speaker
+        needsSameSpeakerTurnGap = completesTurn
+        return (startMS, endMS)
+    }
+}

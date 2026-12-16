@@ -28,6 +28,25 @@ public struct ConversationHistory: Sendable, Equatable {
     public func appending(_ exchange: ConversationExchange) -> ConversationHistory {
         ConversationHistory(summary: summary, exchanges: exchanges + [exchange])
     }
+
+    /// Drops any condensed summary and halves remaining exchanges (always shedding at least one exchange
+    /// when non-empty) so emergency context-window recovery converges strictly to `.empty`.
+    public func emergencyReduced() -> ConversationHistory {
+        let keepCount = exchanges.count <= 1 ? 0 : max(1, exchanges.count / 2)
+        let trimmed = keepCount == 0 ? [] : Array(exchanges.suffix(keepCount))
+        return ConversationHistory(summary: nil, exchanges: trimmed)
+    }
+}
+
+/// Spoken reply alongside the effective history retained by the model session (after any emergency overflow trim).
+public struct RoleplayReplyOutcome: Sendable, Equatable {
+    public let reply: String
+    public let effectiveHistory: ConversationHistory
+
+    public init(reply: String, effectiveHistory: ConversationHistory) {
+        self.reply = reply
+        self.effectiveHistory = effectiveHistory
+    }
 }
 
 /// Input prompt passed to the conversation model.

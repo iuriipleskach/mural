@@ -115,6 +115,34 @@ private actor AFMSessionManager {
     private var forceRebuildNextTurn = false
 
     func generateReply(for prompt: RoleplayPrompt) async throws -> String {
+        try await generateReplyOutcome(for: prompt).reply
+    }
+
+    /// Runs `respond`, looping emergency history reduction on context overflow until it succeeds or the
+    /// history is already empty (then rethrows). Terminates because each reduction strictly shrinks history.
+    private func respondReducingOnOverflow(
+        session initial: LanguageModelSession,
+        prompt: RoleplayPrompt,
+        workingHistory: inout ConversationHistory,
+        promptText: String,
+        options: GenerationOptions
+    ) async throws -> (session: LanguageModelSession, content: String) {
+        var active = initial
+        while true {
+            do {
+                let response = try await active.respond(to: promptText, options: options)
+                return (active, response.content)
+            } catch where Self.isContextSizeExceeded(error) {
+                try Task.checkCancellation()
+                let reduced = Self.emergencyReducedHistory(workingHistory)
+                guard reduced != workingHistory else { throw error }
+                workingHistory = reduced
+                active = makeSession(for: prompt, history: workingHistory)
+            }
+        }
+    }
+
+    func generateReplyOutcome(for prompt: RoleplayPrompt) async throws -> RoleplayReplyOutcome {
         try Task.checkCancellation()
 
         let canReuse = !forceRebuildNextTurn
@@ -146,17 +174,15 @@ private actor AFMSessionManager {
         let firstPromptText = promptBuilder.activeTurnPrompt(for: prompt)
         let firstOptions = GenerationOptions(temperature: 0.75, maximumResponseTokens: 160)
 
-        let firstRaw: String
-        do {
-            let response = try await activeSession.respond(to: firstPromptText, options: firstOptions)
-            firstRaw = response.content
-        } catch where Self.isContextSizeExceeded(error) {
-            try Task.checkCancellation()
-            workingHistory = Self.emergencyReducedHistory(workingHistory)
-            activeSession = makeSession(for: prompt, history: workingHistory)
-            let response = try await activeSession.respond(to: firstPromptText, options: firstOptions)
-            firstRaw = response.content
-        }
+        let first = try await respondReducingOnOverflow(
+            session: activeSession,
+            prompt: prompt,
+            workingHistory: &workingHistory,
+            promptText: firstPromptText,
+            options: firstOptions
+        )
+        activeSession = first.session
+        let firstRaw = first.content
 
         try Task.checkCancellation()
 
@@ -184,29 +210,21 @@ private actor AFMSessionManager {
             )
             let retryOptions = GenerationOptions(temperature: 0.9, maximumResponseTokens: 160)
 
-            do {
-                let retryResponse = try await activeSession.respond(to: retryPromptText, options: retryOptions)
-                let retrySanitized = ReplySanitizer.sanitize(retryResponse.content)
-                if !retrySanitized.isEmpty {
-                    finalRaw = retryResponse.content
-                    finalReply = retrySanitized
-                } else {
-                    // Retry yielded empty output while activeSession absorbed the retry turn; force rebuild next turn.
-                    finalRaw = ""
-                }
-            } catch where Self.isContextSizeExceeded(error) {
-                try Task.checkCancellation()
-                workingHistory = Self.emergencyReducedHistory(workingHistory)
-                activeSession = makeSession(for: prompt, history: workingHistory)
-
-                let retryResponse = try await activeSession.respond(to: retryPromptText, options: retryOptions)
-                let retrySanitized = ReplySanitizer.sanitize(retryResponse.content)
-                if !retrySanitized.isEmpty {
-                    finalRaw = retryResponse.content
-                    finalReply = retrySanitized
-                } else {
-                    finalRaw = ""
-                }
+            let retry = try await respondReducingOnOverflow(
+                session: activeSession,
+                prompt: prompt,
+                workingHistory: &workingHistory,
+                promptText: retryPromptText,
+                options: retryOptions
+            )
+            activeSession = retry.session
+            let retrySanitized = ReplySanitizer.sanitize(retry.content)
+            if !retrySanitized.isEmpty {
+                finalRaw = retry.content
+                finalReply = retrySanitized
+            } else {
+                // Retry yielded empty output while activeSession absorbed the retry turn; force rebuild next turn.
+                finalRaw = ""
             }
         }
 
@@ -214,7 +232,7 @@ private actor AFMSessionManager {
 
         if finalReply.isEmpty {
             finalReply = "Could you tell me a little more about that?"
-            return finalReply
+            return RoleplayReplyOutcome(reply: finalReply, effectiveHistory: workingHistory)
         }
 
         let transcriptMatchesExact = finalReply == finalRaw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -233,13 +251,11 @@ private actor AFMSessionManager {
             self.forceRebuildNextTurn = false
         }
 
-        return finalReply
+        return RoleplayReplyOutcome(reply: finalReply, effectiveHistory: workingHistory)
     }
 
     private static func emergencyReducedHistory(_ history: ConversationHistory) -> ConversationHistory {
-        let keepCount = history.exchanges.count <= 1 ? 0 : max(1, history.exchanges.count / 2)
-        let trimmed = keepCount == 0 ? [] : Array(history.exchanges.suffix(keepCount))
-        return ConversationHistory(summary: nil, exchanges: trimmed)
+        history.emergencyReduced()
     }
 
     private func makeSession(for prompt: RoleplayPrompt, history: ConversationHistory) -> LanguageModelSession {
@@ -291,23 +307,6 @@ private actor AFMSessionManager {
 }
 #endif
 
-public protocol RoleplayModelProviding: Sendable {
-    func generateReply(for prompt: RoleplayPrompt) async throws -> String
-    func extractCorrection(previousPartnerTurn: String?, learnerUtterance: String) async throws -> CorrectionSuggestion?
-    func generateTurn(for prompt: RoleplayPrompt) async throws -> RoleplayTurn
-}
-
-extension RoleplayModelProviding {
-    public func generateTurn(for prompt: RoleplayPrompt) async throws -> RoleplayTurn {
-        let reply = try await generateReply(for: prompt)
-        let correction = try await extractCorrection(
-            previousPartnerTurn: prompt.history.exchanges.last?.partner,
-            learnerUtterance: prompt.learnerUtterance
-        )
-        return RoleplayTurn(reply: reply, correction: correction)
-    }
-}
-
 public protocol SessionAssessmentProviding: Sendable {
     func assessSession(passage: Passage, context: String, languageID: String) async throws -> Assessment
 }
@@ -329,15 +328,19 @@ public struct FoundationModelProvider: RoleplayModelProviding, SessionAssessment
     }
 
     public func generateReply(for prompt: RoleplayPrompt) async throws -> String {
+        try await generateReplyOutcome(for: prompt).reply
+    }
+
+    public func generateReplyOutcome(for prompt: RoleplayPrompt) async throws -> RoleplayReplyOutcome {
         #if canImport(FoundationModels)
         if Self.isAvailable {
             let manager = sessionManager
             return try await AFMExecutionGate.shared.withExclusiveAccess {
-                try await manager.generateReply(for: prompt)
+                try await manager.generateReplyOutcome(for: prompt)
             }
         }
         #endif
-        return try await MockRoleplayModel().generateReply(for: prompt)
+        return try await MockRoleplayModel().generateReplyOutcome(for: prompt)
     }
 
     public func extractCorrection(
