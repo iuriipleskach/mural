@@ -51,6 +51,7 @@ public struct TranscriptCondenser: Sendable {
     public let budget: TokenBudget
     public let estimator: TokenEstimator
     public let keepRecentExchanges: Int
+    public let maxRecentExchanges: Int
     private let summarizer: any TranscriptSummarizing
     private let builder = PromptBuilder()
 
@@ -58,12 +59,15 @@ public struct TranscriptCondenser: Sendable {
         budget: TokenBudget = .afmDefault,
         estimator: TokenEstimator = TokenEstimator(),
         summarizer: any TranscriptSummarizing = DeterministicSummarizer(),
-        keepRecentExchanges: Int = 3
+        keepRecentExchanges: Int = 8,
+        maxRecentExchanges: Int? = nil
     ) {
         self.budget = budget
         self.estimator = estimator
         self.summarizer = summarizer
-        self.keepRecentExchanges = max(1, keepRecentExchanges)
+        let keep = max(1, keepRecentExchanges)
+        self.keepRecentExchanges = keep
+        self.maxRecentExchanges = max(keep, maxRecentExchanges ?? (keep + max(1, keep / 2)))
     }
 
     public func promptTokens(
@@ -91,7 +95,7 @@ public struct TranscriptCondenser: Sendable {
             history: history,
             pendingUtterance: pendingUtterance
         )
-        guard !budget.fits(promptTokens: tokensBefore) else {
+        guard !budget.fits(promptTokens: tokensBefore) || history.exchanges.count > maxRecentExchanges else {
             return CondensationOutcome(history: history, record: nil)
         }
 

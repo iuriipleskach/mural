@@ -5,21 +5,26 @@ import MuralCore
 import FoundationModels
 
 @Generable
-public struct AFMRoleplayTurn: Sendable, Equatable {
-    @Guide(description: "Your natural, warm spoken English reply (1 to 3 short sentences, ending with at most one question). Do not lecture about grammar in the spoken reply.")
-    public var reply: String
+public struct AFMCorrectionCheck: Sendable, Equatable {
+    @Guide(description: "True ONLY if the learner's utterance contains a clear English grammar, vocabulary, or register error; false if the utterance is already natural or acceptable spoken English.")
+    public var hasError: Bool
 
-    @Guide(description: "Exact substring from the learner's latest utterance that contained a clear English grammar, vocabulary, or register error, or empty string if none.")
+    @Guide(description: "Exact substring from the learner's utterance that contained the error, or nil when hasError is false.")
     public var correctionOriginal: String?
 
-    @Guide(description: "Corrected English phrasing for correctionOriginal, or empty string if no correction is needed.")
+    @Guide(description: "Corrected English phrasing for correctionOriginal, or nil when hasError is false.")
     public var correctionCorrected: String?
 
-    @Guide(description: "Category of the correction: grammar, vocab, or register, or empty string if none.")
+    @Guide(description: "Category of the correction: 'grammar', 'vocab', or 'register', or nil when hasError is false.")
     public var correctionCategory: String?
 
-    public init(reply: String, correctionOriginal: String? = nil, correctionCorrected: String? = nil, correctionCategory: String? = nil) {
-        self.reply = reply
+    public init(
+        hasError: Bool,
+        correctionOriginal: String? = nil,
+        correctionCorrected: String? = nil,
+        correctionCategory: String? = nil
+    ) {
+        self.hasError = hasError
         self.correctionOriginal = correctionOriginal
         self.correctionCorrected = correctionCorrected
         self.correctionCategory = correctionCategory
@@ -63,18 +68,253 @@ public struct AFMSessionAssessment: Sendable, Equatable {
         self.words = words
     }
 }
-#endif
 
-public protocol RoleplayModelProviding: Sendable {
-    func generateTurn(for prompt: RoleplayPrompt) async throws -> RoleplayTurn
+/// Process-wide non-reentrant FIFO gate serializing all on-device Apple FoundationModels ANE invocations
+/// across conversational turns, async grammar checks, and post-session vocabulary assessments.
+private actor AFMExecutionGate {
+    static let shared = AFMExecutionGate()
+
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquire() async {
+        if !isLocked {
+            isLocked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    private func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            isLocked = false
+        }
+    }
+
+    func withExclusiveAccess<T: Sendable>(
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        await acquire()
+        defer { release() }
+        try Task.checkCancellation()
+        return try await operation()
+    }
 }
+
+private actor AFMSessionManager {
+    private let promptBuilder = PromptBuilder()
+    private var session: LanguageModelSession?
+    private var cachedBaseInstructions: String?
+    private var cachedSummary: String?
+    private var cachedExchanges: [ConversationExchange] = []
+    private var forceRebuildNextTurn = false
+
+    func generateReply(for prompt: RoleplayPrompt) async throws -> String {
+        try await generateReplyOutcome(for: prompt).reply
+    }
+
+    /// Runs `respond`, looping emergency history reduction on context overflow until it succeeds or the
+    /// history is already empty (then rethrows). Terminates because each reduction strictly shrinks history.
+    private func respondReducingOnOverflow(
+        session initial: LanguageModelSession,
+        prompt: RoleplayPrompt,
+        workingHistory: inout ConversationHistory,
+        promptText: String,
+        options: GenerationOptions
+    ) async throws -> (session: LanguageModelSession, content: String) {
+        var active = initial
+        while true {
+            do {
+                let response = try await active.respond(to: promptText, options: options)
+                return (active, response.content)
+            } catch where Self.isContextSizeExceeded(error) {
+                try Task.checkCancellation()
+                let reduced = Self.emergencyReducedHistory(workingHistory)
+                guard reduced != workingHistory else { throw error }
+                workingHistory = reduced
+                active = makeSession(for: prompt, history: workingHistory)
+            }
+        }
+    }
+
+    func generateReplyOutcome(for prompt: RoleplayPrompt) async throws -> RoleplayReplyOutcome {
+        try Task.checkCancellation()
+
+        let canReuse = !forceRebuildNextTurn
+            && session != nil
+            && PromptBuilder.canReuseSession(
+                cachedBaseInstructions: cachedBaseInstructions,
+                cachedSummary: cachedSummary,
+                cachedExchanges: cachedExchanges,
+                for: prompt
+            )
+
+        var workingHistory = prompt.history
+        var activeSession: LanguageModelSession
+        if canReuse, let existing = session {
+            activeSession = existing
+        } else {
+            activeSession = makeSession(for: prompt, history: workingHistory)
+        }
+
+        // Disarm cached session state BEFORE calling `respond`, because `LanguageModelSession.respond`
+        // mutates `activeSession.transcript` in place. If any error or cancellation escapes, the mutated
+        // session will never be reused on a subsequent turn.
+        self.session = nil
+        self.cachedBaseInstructions = nil
+        self.cachedSummary = nil
+        self.cachedExchanges = []
+        self.forceRebuildNextTurn = true
+
+        let firstPromptText = promptBuilder.activeTurnPrompt(for: prompt)
+        let firstOptions = GenerationOptions(temperature: 0.75, maximumResponseTokens: 160)
+
+        let first = try await respondReducingOnOverflow(
+            session: activeSession,
+            prompt: prompt,
+            workingHistory: &workingHistory,
+            promptText: firstPromptText,
+            options: firstOptions
+        )
+        activeSession = first.session
+        let firstRaw = first.content
+
+        try Task.checkCancellation()
+
+        var finalRaw = firstRaw
+        var finalReply = ReplySanitizer.sanitize(firstRaw)
+
+        let recentPartnerReplies = Array(workingHistory.exchanges.suffix(3).map(\.partner))
+        let bypassRepetition = RepetitionDetector.shouldBypass(
+            learnerUtterance: prompt.learnerUtterance,
+            ephemeralDirective: prompt.ephemeralDirective
+        )
+
+        if RepetitionDetector.isRepetitive(
+            candidate: finalReply,
+            recentPartnerReplies: recentPartnerReplies,
+            bypassForHelpOrRepeat: bypassRepetition
+        ) {
+            // Roll back the rejected duplicate response by rebuilding the transcript before retrying
+            // so the duplicate output never poisons the LanguageModelSession KV cache.
+            activeSession = makeSession(for: prompt, history: workingHistory)
+
+            let retryPromptText = promptBuilder.activeTurnPrompt(
+                for: prompt,
+                additionalDirective: RepetitionDetector.antiRepetitionDirective
+            )
+            let retryOptions = GenerationOptions(temperature: 0.9, maximumResponseTokens: 160)
+
+            let retry = try await respondReducingOnOverflow(
+                session: activeSession,
+                prompt: prompt,
+                workingHistory: &workingHistory,
+                promptText: retryPromptText,
+                options: retryOptions
+            )
+            activeSession = retry.session
+            let retrySanitized = ReplySanitizer.sanitize(retry.content)
+            if !retrySanitized.isEmpty {
+                finalRaw = retry.content
+                finalReply = retrySanitized
+            } else {
+                // Retry yielded empty output while activeSession absorbed the retry turn; force rebuild next turn.
+                finalRaw = ""
+            }
+        }
+
+        try Task.checkCancellation()
+
+        if finalReply.isEmpty {
+            finalReply = "Could you tell me a little more about that?"
+            return RoleplayReplyOutcome(reply: finalReply, effectiveHistory: workingHistory)
+        }
+
+        let transcriptMatchesExact = finalReply == finalRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if transcriptMatchesExact {
+            let nextIndex = (workingHistory.exchanges.last?.index ?? -1) + 1
+            var committedExchanges = workingHistory.exchanges
+            committedExchanges.append(ConversationExchange(
+                index: nextIndex,
+                learner: prompt.learnerUtterance,
+                partner: finalReply
+            ))
+            self.session = activeSession
+            self.cachedBaseInstructions = prompt.baseInstructions
+            self.cachedSummary = workingHistory.summary
+            self.cachedExchanges = committedExchanges
+            self.forceRebuildNextTurn = false
+        }
+
+        return RoleplayReplyOutcome(reply: finalReply, effectiveHistory: workingHistory)
+    }
+
+    private static func emergencyReducedHistory(_ history: ConversationHistory) -> ConversationHistory {
+        history.emergencyReduced()
+    }
+
+    private func makeSession(for prompt: RoleplayPrompt, history: ConversationHistory) -> LanguageModelSession {
+        let effectivePrompt = RoleplayPrompt(
+            baseInstructions: prompt.baseInstructions,
+            ephemeralDirective: prompt.ephemeralDirective,
+            history: history,
+            learnerUtterance: prompt.learnerUtterance
+        )
+        let systemText = promptBuilder.sessionInstructions(for: effectivePrompt)
+
+        var entries: [FoundationModels.Transcript.Entry] = [
+            .instructions(
+                FoundationModels.Transcript.Instructions(
+                    segments: [.text(FoundationModels.Transcript.TextSegment(content: systemText))],
+                    toolDefinitions: []
+                )
+            )
+        ]
+
+        for pair in promptBuilder.transcriptPairs(for: history) {
+            let promptEntry = FoundationModels.Transcript.Prompt(
+                segments: [.text(FoundationModels.Transcript.TextSegment(content: pair.prompt))],
+                options: GenerationOptions(),
+                responseFormat: nil
+            )
+            let responseEntry = FoundationModels.Transcript.Response(
+                assetIDs: [],
+                segments: [.text(FoundationModels.Transcript.TextSegment(content: pair.response))]
+            )
+            entries.append(.prompt(promptEntry))
+            entries.append(.response(responseEntry))
+        }
+
+        let transcript = FoundationModels.Transcript(entries: entries)
+        return LanguageModelSession(model: .default, tools: [], transcript: transcript)
+    }
+
+    private static func isContextSizeExceeded(_ error: Error) -> Bool {
+        if case LanguageModelSession.GenerationError.exceededContextWindowSize = error {
+            return true
+        }
+        if #available(iOS 27.0, macOS 27.0, visionOS 27.0, watchOS 27.0, *),
+           case LanguageModelError.contextSizeExceeded = error {
+            return true
+        }
+        return false
+    }
+}
+#endif
 
 public protocol SessionAssessmentProviding: Sendable {
     func assessSession(passage: Passage, context: String, languageID: String) async throws -> Assessment
 }
 
 public struct FoundationModelProvider: RoleplayModelProviding, SessionAssessmentProviding {
-    private let promptBuilder = PromptBuilder()
+    #if canImport(FoundationModels)
+    private let sessionManager = AFMSessionManager()
+    #endif
 
     public init() {}
 
@@ -87,37 +327,92 @@ public struct FoundationModelProvider: RoleplayModelProviding, SessionAssessment
         return false
     }
 
-    public func generateTurn(for prompt: RoleplayPrompt) async throws -> RoleplayTurn {
+    public func generateReply(for prompt: RoleplayPrompt) async throws -> String {
+        try await generateReplyOutcome(for: prompt).reply
+    }
+
+    public func generateReplyOutcome(for prompt: RoleplayPrompt) async throws -> RoleplayReplyOutcome {
         #if canImport(FoundationModels)
         if Self.isAvailable {
-            let session = LanguageModelSession(instructions: prompt.instructions)
-            let renderedPrompt = promptBuilder.render(prompt, includeInstructions: false)
-            let response = try await session.respond(to: renderedPrompt, generating: AFMRoleplayTurn.self)
-            let raw = response.content
-
-            var suggestion: CorrectionSuggestion? = nil
-            if let orig = raw.correctionOriginal?.trimmingCharacters(in: .whitespacesAndNewlines),
-               let corr = raw.correctionCorrected?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !orig.isEmpty, !corr.isEmpty {
-                let catRaw = raw.correctionCategory?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) ?? "grammar"
-                let cat = CorrectionCategory(rawValue: catRaw) ?? .grammar
-                suggestion = CorrectionSuggestion(originalSpan: orig, correctedSpan: corr, category: cat)
+            let manager = sessionManager
+            return try await AFMExecutionGate.shared.withExclusiveAccess {
+                try await manager.generateReplyOutcome(for: prompt)
             }
-
-            return RoleplayTurn(reply: raw.reply, correction: suggestion)
         }
         #endif
-        return try await MockRoleplayModel().generateTurn(for: prompt)
+        return try await MockRoleplayModel().generateReplyOutcome(for: prompt)
+    }
+
+    public func extractCorrection(
+        previousPartnerTurn: String?,
+        learnerUtterance: String
+    ) async throws -> CorrectionSuggestion? {
+        guard CorrectionGate.shouldEvaluateUtterance(learnerUtterance) else {
+            return nil
+        }
+
+        #if canImport(FoundationModels)
+        if Self.isAvailable {
+            let raw = try await AFMExecutionGate.shared.withExclusiveAccess {
+                let instructions = """
+                Check the learner's English utterance for at most one clear grammar, vocabulary, or register error. \
+                Ignore punctuation, capitalization, and valid casual spoken English. \
+                Set hasError to false when the utterance is already acceptable.
+                """
+                let session = LanguageModelSession(instructions: instructions)
+                var inputLines: [String] = []
+                if let previous = previousPartnerTurn?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !previous.isEmpty {
+                    inputLines.append("Previous partner turn: \(previous)")
+                }
+                inputLines.append("Learner utterance: \(learnerUtterance)")
+
+                let options = GenerationOptions(temperature: 0.1, maximumResponseTokens: 80)
+                let response = try await session.respond(
+                    to: inputLines.joined(separator: "\n"),
+                    generating: AFMCorrectionCheck.self,
+                    options: options
+                )
+                return response.content
+            }
+
+            guard raw.hasError,
+                  let orig = raw.correctionOriginal?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let corr = raw.correctionCorrected?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !orig.isEmpty, !corr.isEmpty else {
+                return nil
+            }
+            let catRaw = raw.correctionCategory?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) ?? "grammar"
+            let cat = CorrectionCategory(rawValue: catRaw) ?? .grammar
+            return CorrectionSuggestion(originalSpan: orig, correctedSpan: corr, category: cat)
+        }
+        #endif
+
+        return try await MockRoleplayModel().extractCorrection(
+            previousPartnerTurn: previousPartnerTurn,
+            learnerUtterance: learnerUtterance
+        )
     }
 
     public func assessSession(passage: Passage, context: String, languageID: String = "en") async throws -> Assessment {
         #if canImport(FoundationModels)
         if Self.isAvailable {
-            let instructions = TeachingPolicy.assessment(language: .english)
-            let session = LanguageModelSession(instructions: instructions)
-            let input = "Context:\n\(context)\nTarget Passage: \(passage.text)"
-            let response = try await session.respond(to: input, generating: AFMSessionAssessment.self)
-            let raw = response.content
+            let passageText = passage.text
+            let shownCorrection: (original: String, corrected: String)? = {
+                guard let correction = passage.correction, correction.isShown else { return nil }
+                return (correction.original, correction.corrected)
+            }()
+
+            let raw = try await AFMExecutionGate.shared.withExclusiveAccess {
+                let instructions = TeachingPolicy.assessment(language: .english)
+                let session = LanguageModelSession(instructions: instructions)
+                var input = "Context:\n\(context)\nTarget Passage: \(passageText)"
+                if let shownCorrection {
+                    input += "\nObserved Correction: '\(shownCorrection.original)' -> '\(shownCorrection.corrected)'"
+                }
+                let response = try await session.respond(to: input, generating: AFMSessionAssessment.self)
+                return response.content
+            }
 
             let proposals = raw.words.prefix(6).map { w -> WordProposal in
                 let kind: EvidenceKind = (w.status.lowercased() == "neededhelp") ? .assisted : .independent
@@ -152,24 +447,17 @@ public struct FoundationModelProvider: RoleplayModelProviding, SessionAssessment
 public struct MockRoleplayModel: RoleplayModelProviding {
     public init() {}
 
-    public func generateTurn(for prompt: RoleplayPrompt) async throws -> RoleplayTurn {
+    public func generateReply(for prompt: RoleplayPrompt) async throws -> String {
         let learner = prompt.learnerUtterance.trimmingCharacters(in: .whitespacesAndNewlines)
         if learner.isEmpty {
-            return RoleplayTurn(
-                reply: "Hello! It's great to talk with you. What are you up to today?",
-                correction: nil
-            )
+            if let directive = prompt.ephemeralDirective?.lowercased(),
+               directive.contains("asks for help") {
+                return "Let me put that more simply: tell me about one thing you enjoyed doing today."
+            }
+            return "Hello! It's great to talk with you. What are you up to today?"
         }
 
-        // Detect simple common learner errors for mock testing
-        var suggestion: CorrectionSuggestion? = nil
         let lower = learner.lowercased()
-        if lower.contains("i goed") {
-            suggestion = CorrectionSuggestion(originalSpan: "I goed", correctedSpan: "I went", category: .grammar)
-        } else if lower.contains("i have 20 years") {
-            suggestion = CorrectionSuggestion(originalSpan: "I have 20 years", correctedSpan: "I am 20 years old", category: .vocab)
-        }
-
         let reply: String
         if lower.contains("coffee") {
             reply = "Coffee is wonderful! Do you prefer espresso or a flat white?"
@@ -180,8 +468,23 @@ public struct MockRoleplayModel: RoleplayModelProviding {
         } else {
             reply = "That's interesting! Could you tell me a little more about that?"
         }
+        return ReplySanitizer.sanitize(reply)
+    }
 
-        return RoleplayTurn(reply: reply, correction: suggestion)
+    public func extractCorrection(
+        previousPartnerTurn: String?,
+        learnerUtterance: String
+    ) async throws -> CorrectionSuggestion? {
+        guard CorrectionGate.shouldEvaluateUtterance(learnerUtterance) else {
+            return nil
+        }
+        let lower = learnerUtterance.lowercased()
+        if lower.contains("i goed") {
+            return CorrectionSuggestion(originalSpan: "I goed", correctedSpan: "I went", category: .grammar)
+        } else if lower.contains("i have 20 years") {
+            return CorrectionSuggestion(originalSpan: "I have 20 years", correctedSpan: "I am 20 years old", category: .vocab)
+        }
+        return nil
     }
 }
 

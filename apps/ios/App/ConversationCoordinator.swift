@@ -32,7 +32,6 @@ public enum ConnectionState: Equatable, Sendable { case idle, connecting, active
     private let api: APIClient
     private let transport = OnDeviceParloTransport()
     private var connectionTask: Task<Void, Never>?
-    private var assessmentTask: Task<Void, Never>?
     private var closeTask: Task<Void, Never>?
     private var durationTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
@@ -43,7 +42,6 @@ public enum ConnectionState: Equatable, Sendable { case idle, connecting, active
     private var activityNow: Double { ProcessInfo.processInfo.systemUptime }
     func noteTypingActivity() { if state == .active { activity.typing(now: activityNow); inactivitySeconds = nil } }
     private var pendingCommands: [String: Date] = [:]
-    private var lastAssessmentKey = ""
     private var startingWithHistory = false
     private var languageGeneration = UUID()
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -113,7 +111,7 @@ public enum ConnectionState: Equatable, Sendable { case idle, connecting, active
               UIApplication.shared.isProtectedDataAvailable else { return }
         releaseBackgroundWork()
         cancelReset(); meanings.reset()
-        error = nil; notice = nil; lastAssessmentKey = ""
+        error = nil; notice = nil
         pendingCommands = [:]
         state = .connecting; isMuted = false
         let record = SessionRecord(languageID: language.id, themeID: selectedTheme?.id, title: selectedTheme?.title)
@@ -149,10 +147,10 @@ public enum ConnectionState: Equatable, Sendable { case idle, connecting, active
         guard !isRunning, id != language.id, LanguageRegistry.module(for: id) != nil else { return }
         cancelReset(); languageGeneration = UUID()
         connectionTask?.cancel(); closeTask?.cancel(); durationTask?.cancel()
-        meanings.reset(); assessmentTask?.cancel(); saveTask?.cancel(); saveTask = nil
+        meanings.reset(); saveTask?.cancel(); saveTask = nil
         session = nil; selectedTheme = nil
         working = false; notice = nil; error = nil
-        lastAssessmentKey = ""; pendingCommands = [:]
+        pendingCommands = [:]
         inputLevel = 0; outputLevel = 0; state = .idle; isMuted = false
         store.selectLanguage(id)
     }
@@ -183,7 +181,7 @@ public enum ConnectionState: Equatable, Sendable { case idle, connecting, active
 
     func deleteLearningData() {
         guard !isRunning else { return }
-        meanings.reset(); assessmentTask?.cancel(); saveTask?.cancel(); saveTask = nil
+        meanings.reset(); saveTask?.cancel(); saveTask = nil
         resetConversation()
         store.deleteAll()
     }
@@ -207,7 +205,7 @@ public enum ConnectionState: Equatable, Sendable { case idle, connecting, active
         guard state == .active || state == .connecting else { return }
         let wasConnecting = state == .connecting
         state = .closing; isMuted = true
-        connectionTask?.cancel(); assessmentTask?.cancel()
+        connectionTask?.cancel()
         durationTask?.cancel(); working = false
         session?.endReason = reason
         if wasConnecting { finish(final: false); return }
@@ -242,7 +240,7 @@ public enum ConnectionState: Equatable, Sendable { case idle, connecting, active
         guard isRunning else { return }
         if UIApplication.shared.applicationState == .background { beginBackgroundWork() }
         closeTask?.cancel(); durationTask?.cancel(); connectionTask?.cancel()
-        assessmentTask?.cancel(); saveTask?.cancel(); saveTask = nil
+        saveTask?.cancel(); saveTask = nil
         transport.disconnect(); pendingCommands = [:]; working = false
         session?.endedAt = .now; session?.usageFinal = final
         save(); state = .ended
@@ -310,11 +308,22 @@ public enum ConnectionState: Equatable, Sendable { case idle, connecting, active
                 else { activity.assistantActive(now: activityNow) }
             }
             if speaker == .assistant { scheduleTranslation() }
-            else if state == .active { scheduleAssessment() }
+        case "session.thinking":
+            if let active = event["active"] as? Bool {
+                working = active
+            }
         case "session.correction":
             if let correction = event["correction"] as? GatedCorrection {
-                if let lastUserPassage = session?.passages.last(where: { $0.speaker == .user }) {
-                    session?.corrections[lastUserPassage.id] = correction
+                let targetPassage: Passage?
+                if let fragmentID = event["fragment_id"] as? String, !fragmentID.isEmpty {
+                    targetPassage = session?.passages.first(where: {
+                        $0.speaker == .user && $0.fragments.contains(where: { $0.id == fragmentID })
+                    })
+                } else {
+                    targetPassage = session?.passages.last(where: { $0.speaker == .user })
+                }
+                if let targetPassage {
+                    session?.corrections[targetPassage.id] = correction
                     scheduleSave()
                 }
             }
@@ -389,52 +398,29 @@ public enum ConnectionState: Equatable, Sendable { case idle, connecting, active
         return FinalAssessmentResult(sessionID: snapshot.id, languageID: snapshot.languageID, assessment: proposed, inputTokens: 0, outputTokens: 0, searchCalls: 0)
     }
 
-    private func scheduleAssessment() {
-        assessmentTask?.cancel()
-        assessmentTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(1))
-                guard let self, let snapshot = self.session,
-                      let p = snapshot.passages.last(where: { $0.speaker == .user }),
-                      p.text.count >= 3,
-                      p.revisionKey != self.lastAssessmentKey,
-                      self.state == .active else { return }
-                let userPassages = snapshot.passages.filter { $0.speaker == .user }
-                guard userPassages.count > 0, userPassages.count % 6 == 0 else { return }
-                let result = try await Self.assess(snapshot: snapshot, passage: p)
-                guard !Task.isCancelled, self.state == .active, self.session?.id == snapshot.id,
-                      let current = self.session else { return }
-                guard let validated = LearningEngine.validate(result.assessment, session: current) else { return }
-                self.session?.assessments.removeAll { $0.passageID == p.id }
-                self.session?.assessments.append(validated)
-                self.lastAssessmentKey = p.revisionKey
-                self.save()
-            } catch {}
-        }
-    }
-
     @discardableResult func sendTyped(_ text: String) async -> Bool {
         typedReplyError = nil
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !working else { return false }
-        guard state == .active, !clean.isEmpty, var draft = session else {
+        guard state == .active, !clean.isEmpty, let currentSession = session else {
             typedReplyError = "Start a conversation before sending your reply."
             return false
         }
-        let sessionID = draft.id
-        let offset = draft.nextTypedVoiceOffsetMS
-        let fragment = Fragment(speaker: .user, text: String(clean.prefix(2000)), startMS: offset, endMS: offset + 1,
+        let clipped = String(clean.prefix(2000))
+        let offset = currentSession.nextTypedVoiceOffsetMS
+        let fragment = Fragment(speaker: .user, text: clipped, startMS: offset, endMS: offset + 1,
                                 meaningVisible: store.preferences.meaningVisible, typed: true)
-        draft.append(fragment)
-        activity.learnerEngaged(now: activityNow); inactivitySeconds = nil
-        working = true
-        defer { if session?.id == sessionID { working = false } }
         session?.append(fragment)
         activity.learnerEngaged(now: activityNow); inactivitySeconds = nil
         save()
-        _ = append("instructions", "The learner typed: \(clean)")
-        scheduleAssessment()
-        return true
+        let accepted = transport.send([
+            "type": "session.user.typed",
+            "event_id": fragment.id,
+            "fragment_id": fragment.id,
+            "text": clipped,
+            "end_ms": fragment.endMS
+        ])
+        if accepted { pendingCommands[fragment.id] = .now }
+        return accepted
     }
 
     func lookup(word: String, sentence: String) async throws -> String {

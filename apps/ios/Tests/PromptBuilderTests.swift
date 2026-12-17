@@ -62,4 +62,105 @@ final class PromptBuilderTests: XCTestCase {
         let renderedWith = builder.render(prompt, includeInstructions: true)
         XCTAssertTrue(renderedWith.contains("You are Mural English Assistant."))
     }
+
+    func testInstructionsIncludeLearnerLevelGoalAndStayUnder150Tokens() {
+        let pastDue = Date.now.addingTimeInterval(-3600)
+        let dueWords = ["journey", "bakery", "commute", "schedule", "neighbor"].enumerated().map { idx, lemma in
+            WordState(
+                id: "en|\(lemma)|sense",
+                lemma: lemma,
+                meaning: "sense",
+                form: lemma,
+                example: "Example \(idx)",
+                bars: 1,
+                understandingCount: 1,
+                independentCount: 1,
+                lastSeen: pastDue,
+                dueAt: pastDue
+            )
+        }
+        let learner = LearnerState(
+            challenge: 3,
+            observationCount: 6,
+            nextGoal: "Practice linking past events with natural time expressions in short stories.",
+            capabilities: ["Describes daily routines"],
+            words: dueWords
+        )
+        let instructions = builder.instructions(
+            theme: ConversationTheme.shared.first,
+            learner: learner,
+            interests: "Specialty coffee, trail running, architecture, photography",
+            ephemeralDirective: "Keep pace gentle and ask one follow-up question."
+        )
+        let estimator = TokenEstimator()
+        XCTAssertLessThanOrEqual(estimator.tokens(in: instructions), 150)
+        XCTAssertTrue(instructions.contains("3/5"))
+        XCTAssertTrue(instructions.contains("Goal:"))
+    }
+
+    func testStatefulSessionPlanAlternationActivePromptsAndReuseRules() {
+        let exchanges = [
+            ConversationExchange(index: 0, learner: "", partner: "Hi! How is your morning going?"),
+            ConversationExchange(index: 1, learner: "Pretty good, I walked my dog.", partner: "Lovely! Where did you walk?")
+        ]
+        let history = ConversationHistory(summary: "L: Hi / M: Welcome", exchanges: exchanges)
+        let prompt = RoleplayPrompt(
+            baseInstructions: "You are Mural.",
+            ephemeralDirective: "Use gentle pace.",
+            history: history,
+            learnerUtterance: "Around the river trail."
+        )
+
+        let sys = builder.sessionInstructions(for: prompt)
+        XCTAssertEqual(sys, "You are Mural.\nEarlier in this conversation (condensed): L: Hi / M: Welcome")
+
+        let pairs = builder.transcriptPairs(for: history)
+        XCTAssertEqual(pairs.count, 2)
+        XCTAssertEqual(pairs[0].prompt, PromptBuilder.cuePlaceholder)
+        XCTAssertEqual(pairs[0].response, "Hi! How is your morning going?")
+        XCTAssertEqual(pairs[1].prompt, "Pretty good, I walked my dog.")
+        XCTAssertEqual(pairs[1].response, "Lovely! Where did you walk?")
+
+        XCTAssertEqual(
+            builder.activeTurnPrompt(for: prompt),
+            "[Tutor directive for this turn: Use gentle pace.]\nAround the river trail."
+        )
+
+        let plainPrompt = RoleplayPrompt(baseInstructions: "You are Mural.", ephemeralDirective: nil, history: history, learnerUtterance: "Around the river trail.")
+        XCTAssertEqual(builder.activeTurnPrompt(for: plainPrompt), "Around the river trail.")
+
+        let cuePrompt = RoleplayPrompt(baseInstructions: "You are Mural.", ephemeralDirective: "Check in gently.", history: history, learnerUtterance: "")
+        XCTAssertEqual(builder.activeTurnPrompt(for: cuePrompt), "[System cue: Check in gently.]")
+
+        // Reuse check: matches exact prefix
+        XCTAssertTrue(PromptBuilder.canReuseSession(
+            cachedBaseInstructions: "You are Mural.",
+            cachedSummary: "L: Hi / M: Welcome",
+            cachedExchanges: exchanges,
+            for: prompt
+        ))
+
+        // Rebuild when starting a new session (empty exchanges)
+        let initialPrompt = RoleplayPrompt(baseInstructions: "You are Mural.", ephemeralDirective: "Begin.", history: .empty, learnerUtterance: "")
+        XCTAssertFalse(PromptBuilder.canReuseSession(
+            cachedBaseInstructions: "You are Mural.",
+            cachedSummary: nil,
+            cachedExchanges: [],
+            for: initialPrompt
+        ))
+
+        // Rebuild when summary changes or exchanges are rolled back
+        XCTAssertFalse(PromptBuilder.canReuseSession(
+            cachedBaseInstructions: "You are Mural.",
+            cachedSummary: nil,
+            cachedExchanges: exchanges,
+            for: prompt
+        ))
+        XCTAssertFalse(PromptBuilder.canReuseSession(
+            cachedBaseInstructions: "You are Mural.",
+            cachedSummary: "L: Hi / M: Welcome",
+            cachedExchanges: Array(exchanges.prefix(1)),
+            for: prompt
+        ))
+    }
 }
